@@ -248,9 +248,14 @@ def run_codex_only(
         totp_secret = str(mailbox.get("totp_secret") or "")
         if not password or not totp_secret:
             raise ValueError("密码 + 2FA 账号缺少密码或 TOTP 密钥")
-        otp_provider = None
         totp_provider = lambda: current_totp(totp_secret)
-        cleanup = lambda: None
+        if str(mailbox.get("code_url") or "").strip():
+            # 2026-12-23: MFA 之后服务端可能还要邮箱验证码（email_otp_verification）；
+            # 有取码地址就给 otp_provider，让 Codex OAuth 能接着过邮箱码。
+            otp_provider, cleanup = _generic_api_otp_provider(mailbox)
+        else:
+            otp_provider = None
+            cleanup = lambda: None
     else:
         raise ValueError(f"暂不支持的邮箱来源: {source}")
 

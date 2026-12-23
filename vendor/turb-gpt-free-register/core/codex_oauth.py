@@ -1065,6 +1065,7 @@ def _submit_email_otp(session: BrowserSession, code: str) -> None:
             f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}: {(resp.text or '')[:300]}"
         )
     logger.info("[Codex] 邮箱 OTP 验证通过")
+    return _resp_json(resp)
 
 
 # ============================================================
@@ -1546,6 +1547,258 @@ def _save_sub2_local_record(
 # 入口
 # ============================================================
 
+
+# ============================================================
+# 2026-12-23 fork: 拿到 Codex OAuth access_token 后，在同一 180s 窗口里换 2FA
+# ============================================================
+def _mfa_rotate_with_token(access_token: str, session: BrowserSession | None = None, *, force_disable_old: bool = True) -> dict:
+    """用刚换到的 Codex OAuth access_token 轮换 TOTP 2FA。
+
+    mfa_info → disable_in_house(旧因子) → enroll(factor_type=totp) → activate_enrollment。
+    需 access_token 内 pwd_auth_time 在 180s 内（刚登录 token 满足）。
+    返回 {"ok":bool,"secret":str,"factor_id":str,"old_ids":[...],"error":str}
+    """
+    import base64 as _b64
+    import json as _json
+    import time as _time
+    import pyotp as _pyotp
+
+    def _claims(tok):
+        try:
+            seg = tok.split(".")[1]
+            return _json.loads(_b64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+        except Exception:
+            return {}
+
+    def _hdr(tok, aid):
+        h = {
+            "Authorization": "Bearer " + tok,
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Origin": "https://chatgpt.com",
+            "Referer": "https://chatgpt.com/",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+        }
+        if aid:
+            h["ChatGPT-Account-Id"] = aid
+        if session is not None:
+            try:
+                h["oai-device-id"] = session.device_id
+            except Exception:
+                pass
+        return h
+
+    Base = "https://chatgpt.com/backend-api"
+    out = {"ok": False, "secret": "", "factor_id": "", "old_ids": [], "error": ""}
+    try:
+        c = _claims(access_token)
+        auth_c = c.get("https://api.openai.com/auth") or {}
+        aid = str(auth_c.get("chatgpt_account_id") or "")
+        pat = c.get("pwd_auth_time")
+        if pat is not None:
+            age = _time.time() - pat / 1000.0
+            logger.info(f"[Codex][2FA] pwd_auth_time 距今 {age:.1f}s")
+            if age > 175:
+                out["error"] = f"pwd_auth_time 已过期 {age:.1f}s，未改 2FA"
+                return out
+
+        import requests as _rq
+        def call(method, path, body=None):
+            r = _rq.request(method, Base + path, headers=_hdr(access_token, aid),
+                            json=body if body is not None else None, timeout=25)
+            try:
+                d = r.json()
+            except Exception:
+                d = {"raw": (r.text or "")[:200]}
+            return r.status_code, d
+
+        st, info = call("GET", "/accounts/mfa_info")
+        if st != 200:
+            out["error"] = f"mfa_info {st}: {str(info)[:160]}"
+            return out
+        totp_factors = ((info.get("factors") or {}).get("totp") or [])
+        old_ids = [f.get("id") for f in totp_factors if isinstance(f, dict) and f.get("id")]
+        out["old_ids"] = old_ids
+        logger.info(f"[Codex][2FA] mfa_info enabled={info.get('mfa_enabled')} old_totp={len(old_ids)}")
+
+        if old_ids and force_disable_old:
+            for fid in old_ids:
+                st, d = call("POST", "/accounts/mfa/user/disable_in_house", {"factor_id": fid})
+                logger.info(f"[Codex][2FA] disable {fid[:8]} -> {st} {str(d)[:100]}")
+                if st >= 400:
+                    out["error"] = f"disable_in_house {st}: {str(d)[:160]}"
+                    return out
+
+        st, en = call("POST", "/accounts/mfa/enroll", {"factor_type": "totp", "source": "settings"})
+        if st != 200:
+            out["error"] = f"enroll {st}: {str(en)[:160]}"
+            return out
+        secret = str(en.get("secret") or "").strip()
+        sid = str(en.get("session_id") or "").strip()
+        factor = en.get("factor") if isinstance(en.get("factor"), dict) else {}
+        if not secret or not sid:
+            out["error"] = f"enroll 缺字段: {str(en)[:200]}"
+            return out
+        # 先存密钥，防 activate 失败丢秘钥
+        out["secret"] = secret
+        out["factor_id"] = str(factor.get("id") or "")
+        logger.info(f"[Codex][2FA] enroll ok secret_len={len(secret)} session_id={sid[:8]}…")
+
+        for attempt in range(1, 4):
+            code = _pyotp.TOTP(secret).now()
+            st, ac = call("POST", "/accounts/mfa/user/activate_enrollment", {
+                "code": code, "factor_type": "totp", "session_id": sid, "source": "settings"})
+            logger.info(f"[Codex][2FA] activate {attempt} -> {st} {str(ac)[:120]}")
+            if st < 400 and (not isinstance(ac, dict) or ac.get("success", True)):
+                out["ok"] = True
+                break
+            _time.sleep(0.6)
+        if out["ok"]:
+            st, info2 = call("GET", "/accounts/mfa_info")
+            logger.info(f"[Codex][2FA] mfa_info after -> {st} enabled={info2.get('mfa_enabled')} totp={[f.get('id','')[:8] for f in ((info2.get('factors') or {}).get('totp') or [])]}")
+        else:
+            out["error"] = "activate_enrollment 未确认成功"
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return out
+
+
+def _email_rebind_with_token(access_token: str, session: BrowserSession | None = None, *, new_email: str = "", code_timeout: int = 120) -> dict:
+    """2026-12-23 fork: 用刚换到的 Codex OAuth access_token 换绑邮箱到我们的域名邮箱。
+
+    change_email/eligibility → begin {email} → mailpool Worker 取 code → verify。
+    换绑不受 180s 窗口限制，但容易撞 24h sensitive_action_cooldown（撞到就直接停，不重试）。
+    返回 {ok, new_email, cooldown_until, error}
+    """
+    import base64 as _b64
+    import json as _json
+    import os as _os
+    import time as _time
+    import uuid as _uuid
+    import urllib.request as _urlreq
+
+    def _claims(tok):
+        try:
+            seg = tok.split(".")[1]
+            return _json.loads(_b64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+        except Exception:
+            return {}
+
+    def _mailpool_url():
+        v = str(_os.getenv("MAILPOOL_URL", "") or "").strip()
+        if v:
+            return v
+        for pth in ("/opt/rebind/mailpool.env", "/opt/codex-sms/mailpool.env"):
+            try:
+                for line in open(pth, encoding="utf-8").read().splitlines():
+                    if line.startswith("MAILPOOL_URL="):
+                        return line.split("=", 1)[1].strip()
+            except Exception:
+                pass
+        return ""
+
+    out = {"ok": False, "new_email": "", "cooldown_until": 0, "error": ""}
+    try:
+        c = _claims(access_token)
+        auth_c = c.get("https://api.openai.com/auth") or {}
+        aid = str(auth_c.get("chatgpt_account_id") or "")
+        domain = str(_os.getenv("REBIND_EMAIL_DOMAIN", "moondiali.cn") or "moondiali.cn").strip()
+        target = (new_email or "").strip() or (_uuid.uuid4().hex[:12] + "@" + domain)
+        out["new_email"] = target
+        mp = _mailpool_url()
+        if not mp:
+            out["error"] = "MAILPOOL_URL 未配置"
+            return out
+
+        import requests as _rq
+        def _hdr(path="", json_body=False):
+            h = {"Authorization": "Bearer " + access_token, "Accept": "*/*", "Referer": "https://chatgpt.com/",
+                 "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
+                 "oai-language": "zh-CN", "x-openai-target-path": path, "x-openai-target-route": path}
+            if aid:
+                h["chatgpt-account-id"] = aid
+            if session is not None:
+                try:
+                    h["oai-device-id"] = session.device_id
+                except Exception:
+                    pass
+            if json_body:
+                h["Content-Type"] = "application/json"
+                h["Origin"] = "https://chatgpt.com"
+            return h
+
+        Base = "https://chatgpt.com"
+        st, elig = (lambda r: (r.status_code, r.json() if r.text else {}))(
+            _rq.get(Base + "/backend-api/accounts/change_email/eligibility", headers=_hdr("/backend-api/accounts/change_email/eligibility"), timeout=25))
+        logger.info(f"[Codex][Rebind] eligibility {st} {str(elig)[:160]}")
+        if st != 200:
+            out["error"] = f"eligibility {st}: {str(elig)[:160]}"
+            return out
+        if isinstance(elig, dict) and elig.get("eligible") is False:
+            out["error"] = f"not eligible: {str(elig)[:160]}"
+            return out
+
+        begin_ts = _time.time()
+        rb = _rq.post(Base + "/backend-api/accounts/change_email/begin", headers=_hdr("/backend-api/accounts/change_email/begin", True), json={"email": target}, timeout=25)
+        try:
+            rb_json = rb.json()
+        except Exception:
+            rb_json = {}
+        logger.info(f"[Codex][Rebind] begin -> {rb.status_code} {str(rb_json)[:200]}")
+        if rb.status_code != 200:
+            det = rb_json.get("detail") if isinstance(rb_json, dict) else None
+            det = det if isinstance(det, dict) else (rb_json if isinstance(rb_json, dict) else {})
+            if det.get("code") == "sensitive_action_cooldown":
+                try:
+                    out["cooldown_until"] = int(str(det.get("param") or 0)) / 1000.0 or 0
+                except Exception:
+                    out["cooldown_until"] = 0
+                out["error"] = f"cooldown_until={out['cooldown_until']}"
+            else:
+                out["error"] = f"begin {rb.status_code}: {str(rb_json)[:200]}"
+            return out
+
+        # 等新邮箱的 6 位码
+        sep = "&" if "?" in mp else "?"
+        code = ""
+        deadline = _time.time() + max(30, int(code_timeout))
+        last_err = ""
+        while _time.time() < deadline:
+            try:
+                q = _urlreq.urlopen(mp + sep + f"after={int(begin_ts - 3)}", timeout=20)
+                d = _json.loads(q.read().decode("utf-8", "ignore"))
+                mail = d.get("mail") or {}
+                to = str(mail.get("to") or "").strip().lower()
+                cd = str(d.get("code") or mail.get("code") or "").strip()
+                if cd and (not to or to == target.lower()):
+                    code = cd
+                    break
+                last_err = f"to={to[:40]} code={'yes' if cd else 'no'}"
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:80]}"
+            _time.sleep(3)
+        if not code:
+            out["error"] = f"mailpool 未收到验证码（{last_err}）"
+            return out
+
+        vj = _rq.post(Base + "/backend-api/accounts/change_email/verify", headers=_hdr("/backend-api/accounts/change_email/verify", True), json={"email": target, "code": code}, timeout=25)
+        try:
+            vj_json = vj.json()
+        except Exception:
+            vj_json = {}
+        logger.info(f"[Codex][Rebind] verify -> {vj.status_code} {str(vj_json)[:200]}")
+        if vj.status_code != 200:
+            out["error"] = f"verify {vj.status_code}: {str(vj_json)[:200]}"
+            return out
+        out["ok"] = True
+        logger.info(f"[Codex][Rebind] 邮箱换绑成功 -> {target}")
+        return out
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return out
+
+
 def run_codex_oauth(
     email: str,
     otp_provider=None,
@@ -1692,6 +1945,35 @@ def run_codex_oauth(
             mfa_payload = _submit_mfa_totp(session, totp_code, factor_id)
             next_page_type = _flow_page_type(mfa_payload)
             auth_next_payload = mfa_payload
+            human_delay("api")
+            if next_page_type == "email_otp_verification":
+                if otp_provider is None:
+                    raise RuntimeError("[Codex] 需要邮箱验证码但未提供 otp_provider")
+                _eo_last = None
+                for _eo_try in range(1, 4):
+                    try:
+                        _eo_code = str(otp_provider(email, after_ts=otp_after_ts) or "").strip()
+                    except Exception as _exc:
+                        _eo_last = _exc
+                        logger.warning(f"[Codex] 等邮箱 OTP 失败（{_eo_try}/3）：{str(_exc)[:160]}")
+                        time.sleep(2)
+                        continue
+                    logger.info("[Codex] 邮箱 OTP 已收到（密码+TOTP 之后）")
+                    try:
+                        _eo_payload = _submit_email_otp(session, _eo_code)
+                    except InvalidEmailOtpError as _exc:
+                        _eo_last = _exc
+                        logger.warning(f"[Codex] 邮箱 OTP 被拒（{_eo_try}/3），稍后重试")
+                        time.sleep(2)
+                        continue
+                    logger.info("[Codex] 邮箱 OTP 验证通过（密码+TOTP 之后）")
+                    _eo_payload = _eo_payload if isinstance(_eo_payload, dict) else {}
+                    logger.info(f"[Codex] 邮箱 OTP 后 page_type={_flow_page_type(_eo_payload) or '?'} keys={list(_eo_payload)[:6]}")
+                    next_page_type = _flow_page_type(_eo_payload)
+                    auth_next_payload = _eo_payload or auth_next_payload
+                    break
+                else:
+                    raise RuntimeError(f"[Codex] 邮箱 OTP 验证失败: {_eo_last}")
             human_delay("api")
         else:
             passwordless_email_otp = _is_login_password_flow(email_flow)
@@ -1840,16 +2122,92 @@ def run_codex_oauth(
         storage = build_codex_storage(token_resp, id_claims)
         path = save_codex_credential(storage, effective_email, id_claims.get("plan_type", ""))
 
+        # 8b. 2026-12-23 fork: 刚换到的 access_token pwd_auth_time 是新鲜的，
+        # 在同一 180s 窗口里把 2FA 换成我们自己的 TOTP（旧因子先禁用）。
+        mfa_result = None
+        try:
+            if not skip_phone_verification and str(getattr(_cfg, "CODEX_ROTATE_2FA_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
+                mfa_result = _mfa_rotate_with_token(str(token_resp.get("access_token") or ""), session)
+                logger.info(f"[Codex][2FA] rotate result ok={mfa_result.get('ok')} error={mfa_result.get('error') or '-'}")
+                if mfa_result.get("secret"):
+                    # 只要 enroll 给了新密钥就落盘（activate 失败也不能丢，否则旧因子已删就锁号）
+                    try:
+                        storage["totp_secret"] = mfa_result.get("secret") or ""
+                        storage["totp_factor_id"] = mfa_result.get("factor_id") or ""
+                        storage["totp_activated"] = bool(mfa_result.get("ok"))
+                        path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except Exception:
+                        pass
+                    try:
+                        side = Path(str(path).replace(".json", ".2fa.json"))
+                        side.write_text(json.dumps({"email": effective_email, "totp_secret": mfa_result.get("secret") or "", "factor_id": mfa_result.get("factor_id") or "", "old_ids": mfa_result.get("old_ids") or [], "activated": bool(mfa_result.get("ok")), "error": mfa_result.get("error") or "", "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
+                        try:
+                            side.chmod(0o600)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning(f"[Codex][2FA] rotate 异常（不影响凭证）: {type(exc).__name__}: {str(exc)[:160]}")
+
+        # 8c. 2026-12-23 fork: 2FA 轮换后，用同一个 access_token 换绑邮箱到我们自己的域名邮箱。
+        # 换绑不受 180s 窗口限制，但可能撞 24h sensitive_action_cooldown（撞到就停，不重试）。
+        rebind_result = None
+        try:
+            if not skip_phone_verification and str(getattr(_cfg, "CODEX_REBIND_EMAIL_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
+                rebind_result = _email_rebind_with_token(str(token_resp.get("access_token") or ""), session)
+                logger.info(f"[Codex][Rebind] result ok={rebind_result.get('ok')} new={rebind_result.get('new_email')} err={rebind_result.get('error') or '-'}")
+                if rebind_result.get("ok") and rebind_result.get("new_email"):
+                    try:
+                        storage["email"] = rebind_result.get("new_email")
+                        storage["email_rebound_from"] = effective_email
+                        path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        rb_side = Path(str(path).replace(".json", ".rebind.json"))
+                        rb_side.write_text(json.dumps({"old_email": effective_email, "new_email": rebind_result.get("new_email"), "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
+                        try:
+                            rb_side.chmod(0o600)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                elif rebind_result.get("cooldown_until"):
+                    try:
+                        cd_side = Path(str(path).replace(".json", ".rebind.json"))
+                        cd_side.write_text(json.dumps({"old_email": effective_email, "cooldown_until": rebind_result.get("cooldown_until"), "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
+                        try:
+                            cd_side.chmod(0o600)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logger.warning(f"[Codex][Rebind] 异常（不影响凭证）: {type(exc).__name__}: {str(exc)[:160]}")
+
         logger.info(
             f"[Codex] 成功：plan={id_claims.get('plan_type') or 'unknown'}，凭证已保存"
         )
+        msg = f"plan={id_claims.get('plan_type') or 'unknown'}"
+        if mfa_result is not None:
+            if mfa_result.get("ok"):
+                msg += " | 2fa_rotated"
+            elif mfa_result.get("secret"):
+                msg += f" | 2fa_pending_activate={str(mfa_result.get('error') or '')[:100]}"
+            else:
+                msg += f" | 2fa_failed={str(mfa_result.get('error') or '')[:100]}"
+        if rebind_result is not None:
+            if rebind_result.get("ok"):
+                msg += " | email_rebound"
+            elif rebind_result.get("cooldown_until"):
+                msg += " | email_cooldown"
+            else:
+                msg += f" | email_rebind_failed={str(rebind_result.get('error') or '')[:100]}"
         return _codex_result(
             status="success",
             ok=True,
             email=effective_email,
             file_path=str(path),
             callback_url=callback_url,
-            message=f"plan={id_claims.get('plan_type') or 'unknown'}",
+            message=msg,
         )
     except AccountUnusableError as exc:
         logger.warning(f"[Codex] 账号已废（{exc.error_code}）")

@@ -624,6 +624,54 @@ class MailboxStore:
                 self._cache_version = self._version
         return removed
 
+    def update_totp_secret(self, email: str, totp_secret: str) -> bool:
+        """2026-12-23: Codex OAuth 末尾换 2FA 后，把新 TOTP 密钥写回账号素材。"""
+        secret = str(totp_secret or "").strip()
+        if not secret:
+            return False
+        with self._lock:
+            records = self._read(readonly=True)
+            account_id = self._id(email)
+            existing = records.get(account_id)
+            if existing is None:
+                target = str(email or "").strip().casefold()
+                existing = next((it for it in records.values() if str(it.get("email") or "").strip().casefold() == target), None)
+                if existing is None:
+                    return False
+                account_id = existing.get("id") or self._id(existing.get("email") or email)
+            record = deepcopy(existing)
+            record["totp_secret"] = secret
+            old_mat = str(record.get("import_material") or "")
+            if old_mat:
+                parts = old_mat.split("----") if "----" in old_mat else old_mat.split("|")
+                if len(parts) == 3:
+                    record["import_material"] = parts[0] + "----" + parts[1] + "----" + secret
+            record["updated_at"] = _now()
+            self._upsert_one_locked(account_id, record)
+            return True
+
+    def update_rebound_email(self, email: str, new_email: str) -> bool:
+        """2026-12-23: 换绑邮箱成功后，把新邮箱记到账号素材里。"""
+        new_email = str(new_email or "").strip()
+        if not new_email:
+            return False
+        with self._lock:
+            records = self._read(readonly=True)
+            account_id = self._id(email)
+            existing = records.get(account_id)
+            if existing is None:
+                target = str(email or "").strip().casefold()
+                existing = next((it for it in records.values() if str(it.get("email") or "").strip().casefold() == target), None)
+                if existing is None:
+                    return False
+                account_id = existing.get("id") or self._id(existing.get("email") or email)
+            record = deepcopy(existing)
+            record["rebound_email"] = new_email
+            record["rebound_at"] = _now()
+            record["updated_at"] = _now()
+            self._upsert_one_locked(account_id, record)
+            return True
+
     def update_codex(
         self,
         email: str,

@@ -90,7 +90,6 @@ class CodexJobManager:
     _MAX_RETRY_LIMIT = 3
     _MAX_BATCH_SIZE = 200
     _DEFAULT_ATTEMPT_TIMEOUT_SECONDS = 600
-    _DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS = 60
 
     def __init__(self, settings: Settings, mailbox_store: MailboxStore):
         self.settings = settings
@@ -163,20 +162,7 @@ class CodexJobManager:
             "pipeline_max_concurrency": self._max_concurrency(),
             "pipeline_max_retries": self._MAX_RETRY_LIMIT,
             "pipeline_attempt_timeout_seconds": self._attempt_timeout_seconds(),
-            "pipeline_worker_startup_timeout_seconds": self._worker_startup_timeout_seconds(),
         }
-
-    def _worker_startup_timeout_seconds(self) -> int:
-        """Return how long to wait for a dispatched worker's 'started' handshake."""
-
-        raw = os.getenv("CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", "") or _project_env(
-            self.settings.project_root, "CODEX_WORKER_STARTUP_TIMEOUT_SECONDS", ""
-        )
-        try:
-            value = int(raw or self._DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS)
-        except (TypeError, ValueError):
-            value = self._DEFAULT_WORKER_STARTUP_TIMEOUT_SECONDS
-        return max(15, min(300, value))
 
     def _attempt_timeout_seconds(self) -> int:
         """Return the hard deadline for one dispatched worker attempt."""
@@ -974,6 +960,34 @@ class CodexJobManager:
                 phone_verified=None if reauth else phone_verified,
                 phone_number=None if reauth else (phone_number or None),
             )
+            # 2026-12-23: Codex OAuth 末尾已换 2FA -> 把新 TOTP 密钥回写到账号素材，
+            # 否则面板里的动态码还是旧密钥的。
+            try:
+                if credential_path:
+                    from pathlib import Path as _P
+                    import json as _j
+                    _side = _P(str(credential_path).replace(".json", ".2fa.json"))
+                    if _side.is_file():
+                        import json as _j
+                        _sd = _j.loads(_side.read_text(encoding="utf-8"))
+                        _sec = str(_sd.get("totp_secret") or "").strip()
+                        if _sec:
+                            self.mailbox_store.update_totp_secret(str(job.get("email") or ""), _sec)
+                            logging.getLogger(__name__).warning("[2FA] 新 TOTP 密钥已写回面板素材 email=%s", str(job.get("email") or ""))
+                    # 2026-12-23: 换绑邮箱成功后记下面板素材的新邮箱
+                    _rside = _P(str(credential_path).replace(".json", ".rebind.json"))
+                    if _rside.is_file():
+                        try:
+                            _rd = _j.loads(_rside.read_text(encoding="utf-8"))
+                            _ne = str(_rd.get("new_email") or "").strip()
+                            if _ne:
+                                self.mailbox_store.update_rebound_email(str(job.get("email") or ""), _ne)
+                                logging.getLogger(__name__).warning("[Rebind] 新邮箱已写回面板素材 -> %s", _ne)
+                        except Exception as _e2:
+                            logging.getLogger(__name__).warning("[Rebind] 回写新邮箱失败: %s", type(_e2).__name__)
+                        s_placeholder = None
+            except Exception as _e:
+                logging.getLogger(__name__).warning("[2FA] 回写新 TOTP 失败: %s", type(_e).__name__)
             if self._success_callback is not None:
                 try:
                     self._success_callback(
@@ -1222,7 +1236,6 @@ class CodexJobManager:
 
         while True:
             timed_out_worker_pids: list[int] = []
-            needs_worker_replenish = False
             desired_workers = 1
             pipeline_finished = False
             with self._lock:
@@ -1235,7 +1248,6 @@ class CodexJobManager:
                 timeout_seconds = int(
                     pipeline.get("attempt_timeout_seconds") or self._attempt_timeout_seconds()
                 )
-                startup_timeout_seconds = self._worker_startup_timeout_seconds()
                 if pipeline.get("stop_requested"):
                     for job_id in job_ids:
                         job = self._jobs.get(job_id)
@@ -1255,8 +1267,6 @@ class CodexJobManager:
                             changed = True
 
                 now_ts = time.time()
-                if any(not worker.is_alive() for worker in self._workers):
-                    needs_worker_replenish = True
                 for dispatch_id, active in list(inflight.items()):
                     active_job = self._jobs.get(str(active.get("job_id") or ""))
                     if active_job is not None and str(active_job.get("status") or "") == "running":
@@ -1264,15 +1274,10 @@ class CodexJobManager:
                     inflight.pop(dispatch_id, None)
                     self._active_dispatches.pop(dispatch_id, None)
                     changed = True
-                busy_worker_pids = {
-                    int(item.get("worker_pid") or 0)
-                    for item in inflight.values()
-                    if int(item.get("worker_pid") or 0)
-                }
                 for dispatch_id, active in list(inflight.items()):
                     elapsed = now_ts - float(active.get("started_ts") or now_ts)
                     worker_pid = int(active.get("worker_pid") or 0)
-                    startup_stalled = (not worker_pid) and elapsed >= startup_timeout_seconds
+                    startup_stalled = (not worker_pid) and elapsed >= 25
                     if not startup_stalled and elapsed < timeout_seconds:
                         continue
                     inflight.pop(dispatch_id, None)
@@ -1281,21 +1286,13 @@ class CodexJobManager:
                     if worker_pid:
                         timed_out_worker_pids.append(worker_pid)
                     elif startup_stalled:
-                        idle_pids = [
-                            int(getattr(w, "pid", 0) or 0)
-                            for w in self._workers
-                            if int(getattr(w, "pid", 0) or 0) not in busy_worker_pids
-                        ]
-                        target_pids = (
-                            idle_pids
-                            if idle_pids
-                            else [int(getattr(w, "pid", 0) or 0) for w in self._workers]
+                        timed_out_worker_pids.extend(
+                            int(getattr(w, "pid", 0) or 0) for w in self._workers
                         )
-                        timed_out_worker_pids.extend(pid for pid in target_pids if pid)
                     if job is None or str(job.get("status") or "") != "running":
                         continue
                     timeout_msg = (
-                        f"任务执行超时：Worker 启动 {startup_timeout_seconds} 秒内未响应，已自动重建进程重试"
+                        "任务执行超时：Worker 启动 25 秒内未响应，已自动重建进程重试"
                         if startup_stalled
                         else (
                             f"任务执行超时：单次执行超过 {timeout_seconds} 秒，"
@@ -1388,8 +1385,6 @@ class CodexJobManager:
             if timed_out_worker_pids:
                 for worker_pid in set(timed_out_worker_pids):
                     self._terminate_worker(worker_pid)
-                self._ensure_workers(desired_workers)
-            elif needs_worker_replenish and not pipeline_finished:
                 self._ensure_workers(desired_workers)
             if pipeline_finished:
                 return
