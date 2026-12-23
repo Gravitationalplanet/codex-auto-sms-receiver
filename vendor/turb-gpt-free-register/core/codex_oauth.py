@@ -2126,6 +2126,36 @@ def run_codex_oauth(
         try:
             if not skip_phone_verification and str(getattr(_cfg, "CODEX_REBIND_EMAIL_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
                 rebind_result = _email_rebind_with_token(str(token_resp.get("access_token") or ""), session)
+                if rebind_result.get("ok"):
+                    # 2026-12-23: verify 后旧 AT 可能立即 401（email_change_service.py 经验）
+                    # -> 用 renewal credential 换新 token + /me 验证；不行标 needs_relogin
+                    try:
+                        from core.rebind_refresh import renew_after_rebind
+                        _rn = renew_after_rebind(str(storage.get("refresh_token") or ""))
+                    except Exception as _e:
+                        _rn = {"ok": False, "error": f"{type(_e).__name__}: {str(_e)[:120]}", "needs_relogin": False}
+                    if _rn.get("ok"):
+                        storage["access_token"] = _rn["access_token"]
+                        if _rn.get("rt_out"):
+                            storage["refresh_token"] = _rn["rt_out"]
+                        if _rn.get("id_token"):
+                            storage["id_token"] = _rn["id_token"]
+                        try:
+                            path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                    else:
+                        logger.warning(f"[Codex][Rebind] 换绑后 refresh 失败: {_rn.get('error')}")
+                    rebind_result["token_refreshed"] = bool(_rn.get("ok"))
+                    rebind_result["needs_relogin"] = bool(_rn.get("needs_relogin"))
+                    if _rn.get("needs_relogin"):
+                        storage["needs_relogin_after_rebind"] = True
+                        try:
+                            path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                        logger.warning("[Codex][Rebind] 新 AT 仍 401 -> 邮箱已换，需用新邮箱重登")
+
                 logger.info(f"[Codex][Rebind] result ok={rebind_result.get('ok')} new={rebind_result.get('new_email')} cooldown={rebind_result.get('cooldown_until')} err={rebind_result.get('error') or '-'}")
                 if rebind_result.get("ok") and rebind_result.get("new_email"):
                     try:
