@@ -1665,9 +1665,9 @@ def _mfa_rotate_with_token(access_token: str, session: BrowserSession | None = N
 
 
 def _email_rebind_with_token(access_token: str, session: BrowserSession | None = None, *, new_email: str = "", code_timeout: int = 120) -> dict:
-    """2026-12-23 fork: 用刚换到的 Codex OAuth access_token 换绑邮箱到我们的域名邮箱。
+    """2026-12-23: 用已有 Codex OAuth access_token 换绑账号邮箱（需 MAILPOOL_URL/REBIND_EMAIL_DOMAIN 环境配置）。
 
-    change_email/eligibility → begin {email} → mailpool Worker 取 code → verify。
+    change_email/eligibility → begin {email} → 取码 URL 取 code → verify。
     换绑不受 180s 窗口限制，但容易撞 24h sensitive_action_cooldown（撞到就直接停，不重试）。
     返回 {ok, new_email, cooldown_until, error}
     """
@@ -1686,25 +1686,21 @@ def _email_rebind_with_token(access_token: str, session: BrowserSession | None =
             return {}
 
     def _mailpool_url():
-        v = str(_os.getenv("MAILPOOL_URL", "") or "").strip()
-        if v:
-            return v
-        for pth in ("/opt/rebind/mailpool.env", "/opt/codex-sms/mailpool.env"):
-            try:
-                for line in open(pth, encoding="utf-8").read().splitlines():
-                    if line.startswith("MAILPOOL_URL="):
-                        return line.split("=", 1)[1].strip()
-            except Exception:
-                pass
-        return ""
+        # 取码地址必须由使用方通过环境变量提供（不内置私有域名/路径）
+        return str(_os.getenv("MAILPOOL_URL", "") or "").strip()
 
     out = {"ok": False, "new_email": "", "cooldown_until": 0, "error": ""}
     try:
         c = _claims(access_token)
         auth_c = c.get("https://api.openai.com/auth") or {}
         aid = str(auth_c.get("chatgpt_account_id") or "")
-        domain = str(_os.getenv("REBIND_EMAIL_DOMAIN", "moondiali.cn") or "moondiali.cn").strip()
-        target = (new_email or "").strip() or (_uuid.uuid4().hex[:12] + "@" + domain)
+        domain = str(_os.getenv("REBIND_EMAIL_DOMAIN", "") or "").strip()
+        target = (new_email or "").strip()
+        if not target:
+            if not domain:
+                out["error"] = "REBIND_EMAIL_DOMAIN 未配置（或显式传入 new_email）"
+                return out
+            target = _uuid.uuid4().hex[:12] + "@" + domain
         out["new_email"] = target
         mp = _mailpool_url()
         if not mp:
@@ -2150,39 +2146,6 @@ def run_codex_oauth(
         except Exception as exc:
             logger.warning(f"[Codex][2FA] rotate 异常（不影响凭证）: {type(exc).__name__}: {str(exc)[:160]}")
 
-        # 8c. 2026-12-23 fork: 2FA 轮换后，用同一个 access_token 换绑邮箱到我们自己的域名邮箱。
-        # 换绑不受 180s 窗口限制，但可能撞 24h sensitive_action_cooldown（撞到就停，不重试）。
-        rebind_result = None
-        try:
-            if not skip_phone_verification and str(getattr(_cfg, "CODEX_REBIND_EMAIL_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
-                rebind_result = _email_rebind_with_token(str(token_resp.get("access_token") or ""), session)
-                logger.info(f"[Codex][Rebind] result ok={rebind_result.get('ok')} new={rebind_result.get('new_email')} err={rebind_result.get('error') or '-'}")
-                if rebind_result.get("ok") and rebind_result.get("new_email"):
-                    try:
-                        storage["email"] = rebind_result.get("new_email")
-                        storage["email_rebound_from"] = effective_email
-                        path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                        rb_side = Path(str(path).replace(".json", ".rebind.json"))
-                        rb_side.write_text(json.dumps({"old_email": effective_email, "new_email": rebind_result.get("new_email"), "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
-                        try:
-                            rb_side.chmod(0o600)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-                elif rebind_result.get("cooldown_until"):
-                    try:
-                        cd_side = Path(str(path).replace(".json", ".rebind.json"))
-                        cd_side.write_text(json.dumps({"old_email": effective_email, "cooldown_until": rebind_result.get("cooldown_until"), "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
-                        try:
-                            cd_side.chmod(0o600)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-        except Exception as exc:
-            logger.warning(f"[Codex][Rebind] 异常（不影响凭证）: {type(exc).__name__}: {str(exc)[:160]}")
-
         logger.info(
             f"[Codex] 成功：plan={id_claims.get('plan_type') or 'unknown'}，凭证已保存"
         )
@@ -2194,13 +2157,7 @@ def run_codex_oauth(
                 msg += f" | 2fa_pending_activate={str(mfa_result.get('error') or '')[:100]}"
             else:
                 msg += f" | 2fa_failed={str(mfa_result.get('error') or '')[:100]}"
-        if rebind_result is not None:
-            if rebind_result.get("ok"):
-                msg += " | email_rebound"
-            elif rebind_result.get("cooldown_until"):
-                msg += " | email_cooldown"
-            else:
-                msg += f" | email_rebind_failed={str(rebind_result.get('error') or '')[:100]}"
+
         return _codex_result(
             status="success",
             ok=True,

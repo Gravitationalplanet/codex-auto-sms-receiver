@@ -118,7 +118,7 @@ SMS_MAX_PRICE: str = ""
 SMS_MAX_RETRIES: int = 10
 # 2026-12-23 fork: Codex OAuth 换成 token 后（180s 窗口内）自动轮换 TOTP 2FA
 CODEX_ROTATE_2FA_AFTER_LOGIN: str = "1"
-# 2026-12-23 fork: Codex OAuth 成功后自动换绑邮箱（moondiali.cn 域名邮箱池）
+# 2026-12-23: Codex OAuth 成功后是否尝试换绑邮箱（需配 REBIND_EMAIL_DOMAIN/MAILPOOL_URL）
 CODEX_REBIND_EMAIL_AFTER_LOGIN: str = "1"
 
 # 单个号等待短信的最长秒数（超时则取消该号换下一个）
