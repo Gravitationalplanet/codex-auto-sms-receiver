@@ -2118,11 +2118,52 @@ def run_codex_oauth(
         storage = build_codex_storage(token_resp, id_claims)
         path = save_codex_credential(storage, effective_email, id_claims.get("plan_type", ""))
 
-        # 8b. 2026-12-23 fork: 刚换到的 access_token pwd_auth_time 是新鲜的，
-        # 在同一 180s 窗口里把 2FA 换成我们自己的 TOTP（旧因子先禁用）。
-        mfa_result = None
+        # 8a. 2026-12-23 fork: 先试换绑邮箱——刚登录完 pwd_auth_time 是新鲜的，begin 要的
+        # recent login 正好满足（2FA 改动之后再试就可能被冷却挡住）。
+        # 换绑成功 → 不再换 2FA（邮箱已是自己的）；换绑失败/冷却 → 回退到换 2FA。
+        rebind_result = None
+        rebind_failed_reason = ""
         try:
-            if not skip_phone_verification and str(getattr(_cfg, "CODEX_ROTATE_2FA_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
+            if not skip_phone_verification and str(getattr(_cfg, "CODEX_REBIND_EMAIL_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
+                rebind_result = _email_rebind_with_token(str(token_resp.get("access_token") or ""), session)
+                logger.info(f"[Codex][Rebind] result ok={rebind_result.get('ok')} new={rebind_result.get('new_email')} cooldown={rebind_result.get('cooldown_until')} err={rebind_result.get('error') or '-'}")
+                if rebind_result.get("ok") and rebind_result.get("new_email"):
+                    try:
+                        storage["email"] = rebind_result.get("new_email")
+                        storage["email_rebound_from"] = effective_email
+                        path.write_text(json.dumps(storage, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    except Exception:
+                        pass
+                    try:
+                        rb_side = Path(str(path).replace(".json", ".rebind.json"))
+                        rb_side.write_text(json.dumps({"old_email": effective_email, "new_email": rebind_result.get("new_email"), "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
+                        try:
+                            rb_side.chmod(0o600)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                else:
+                    rebind_failed_reason = str(rebind_result.get("error") or "")
+                    try:
+                        cd_side = Path(str(path).replace(".json", ".rebind.json"))
+                        cd_side.write_text(json.dumps({"old_email": effective_email, "ok": False, "cooldown_until": rebind_result.get("cooldown_until") or 0, "error": rebind_failed_reason[:300], "at": int(time.time())}, ensure_ascii=False) + "\n", encoding="utf-8")
+                        try:
+                            cd_side.chmod(0o600)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+        except Exception as exc:
+            rebind_failed_reason = f"{type(exc).__name__}: {str(exc)[:160]}"
+            logger.warning(f"[Codex][Rebind] 异常（跳过，继续 2FA）: {rebind_failed_reason}")
+
+        # 8b. 2026-12-23 fork: 2FA 只在换绑没成功时做（用户：邮箱换成了就不用再换 2FA）。
+        # 刚换到的 access_token pwd_auth_time 是新鲜的，在同一 180s 窗口里换 TOTP（旧因子先禁用）。
+        mfa_result = None
+        rebind_ok = bool(rebind_result and rebind_result.get("ok"))
+        try:
+            if not skip_phone_verification and not rebind_ok and str(getattr(_cfg, "CODEX_ROTATE_2FA_AFTER_LOGIN", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
                 mfa_result = _mfa_rotate_with_token(str(token_resp.get("access_token") or ""), session)
                 logger.info(f"[Codex][2FA] rotate result ok={mfa_result.get('ok')} error={mfa_result.get('error') or '-'}")
                 if mfa_result.get("secret"):
@@ -2150,6 +2191,15 @@ def run_codex_oauth(
             f"[Codex] 成功：plan={id_claims.get('plan_type') or 'unknown'}，凭证已保存"
         )
         msg = f"plan={id_claims.get('plan_type') or 'unknown'}"
+        if rebind_result is not None:
+            if rebind_result.get("ok"):
+                msg += " | email_rebound"
+            elif rebind_result.get("cooldown_until"):
+                msg += " | email_cooldown"
+            elif rebind_result.get("error"):
+                msg += " | email_rebind_failed=" + str(rebind_result.get("error") or "")[:80]
+        if rebind_ok and mfa_result is None:
+            msg += " | 2fa_skipped(email_rebound)"
         if mfa_result is not None:
             if mfa_result.get("ok"):
                 msg += " | 2fa_rotated"
